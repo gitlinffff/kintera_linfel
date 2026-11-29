@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
+#include <mutex>
 
 // torch
 #include <ATen/Parallel.h>  // at::parallel_for (fused kernels)
@@ -15,6 +17,7 @@
 #include "eval_uhs.hpp"
 #include "h2_dissociation_scalar.hpp"  // fused per-cell scalar EOS
 #include "h2_rotation.h"
+#include "h2diss_fused.hpp"  // CUDA fused path
 #include "log_svp.hpp"
 #include "thermo.hpp"
 #include "thermo_dispatch.hpp"
@@ -214,6 +217,7 @@ void ThermoYImpl::compute_into(std::string ab,
         "mass fraction size mismatch");
   }
   if (ab == "VU->T" || ab == "PV->T") _counter(args[0].device());
+  if (_h2diss_cuda(ab, args, out)) return;
 
   if (ab == "V->Y") {
     _ivol_to_yfrac(args[0], out);
@@ -745,6 +749,64 @@ void ThermoYImpl::_pres_to_temp_fused(torch::Tensor pres, torch::Tensor ivol,
   failures()[2].add_(nbad.load() > 0 ? 1 : 0);  // as solve(): one per call
   warm_pv.resize_({n});
   warm_pv.copy_(seed_t);
+}
+
+bool ThermoYImpl::_h2diss_cuda(std::string const& ab,
+                               std::vector<torch::Tensor> const& args,
+                               torch::Tensor& out) const {
+  H2dissFusedArgs a;
+  int iv;  // position of V in args
+  if (ab == "VT->P") {
+    a.kind = H2dissFused::pres, iv = 0;
+  } else if (ab == "VT->U") {
+    a.kind = H2dissFused::intEng, iv = 0;
+  } else if (ab == "VT->cv") {
+    a.kind = H2dissFused::cv, iv = 0;
+  } else if (ab == "PVT->S") {
+    a.kind = H2dissFused::entropy, iv = 1;
+  } else if (ab == "VU->T") {
+    a.kind = H2dissFused::vu_to_T, iv = 0;
+  } else if (ab == "PV->T") {
+    a.kind = H2dissFused::pv_to_T, iv = 1;
+  } else {
+    return false;
+  }
+  auto const& ivol = args[iv];
+  if (!h2diss_fused_cuda_ok(options, ivol, ivol)) return false;
+  // x: T (VT->*, PVT->S), intEng (VU->T), P (PV->T)
+  auto const& x = ab == "PVT->S" ? args[2] : args[1 - iv];
+  auto rho = ivol.select(-1, 0);
+  // the cell layout of the kernel; anything else takes the general path
+  if (!out.is_contiguous() || !x.is_contiguous() || !rho.is_contiguous() ||
+      x.sizes() != out.sizes() || rho.sizes() != out.sizes() ||
+      x.scalar_type() != torch::kFloat64 ||
+      out.scalar_type() != torch::kFloat64 || inv_mu.device() != out.device())
+    return false;
+  a.out = out, a.rho = rho, a.x = x;
+  a.ab = h2diss_coeffs_cached(ivol);
+  a.inv_mu = inv_mu, a.u0 = u0, a.cv0 = cv0;
+  a.nH = options->h2_diss_nH(), a.nHe = options->h2_diss_nHe();
+  a.u0c = options->uref_R()[0] + kNasa9Tref * options->cref_R()[0];
+  a.ftol = options->ftol(), a.gas_floor = options->gas_floor();
+  a.max_iter = options->max_iter();
+  if (a.kind == H2dissFused::vu_to_T || a.kind == H2dissFused::pv_to_T) {
+    a.row = a.kind == H2dissFused::vu_to_T ? 1 : 2;
+    a.seed =
+        named_buffers(/*recurse=*/false)[a.row == 1 ? "warm_vu" : "warm_pv"];
+    a.warm = a.seed.numel() == out.numel() && a.seed.device() == out.device();
+    if (!a.warm) a.seed.resize_({out.numel()});  // filled by the kernel
+    static std::mutex m;
+    static std::map<int, torch::Tensor> flags;  // per device, one int32
+    {
+      std::lock_guard<std::mutex> lock(m);
+      auto& f = flags[out.device().index()];
+      if (!f.defined()) f = torch::empty({1}, out.options().dtype(torch::kInt));
+      a.flag = f;
+    }
+    a.failures = failures();
+  }
+  at::native::call_h2diss_fused(out.device().type(), a);
+  return true;
 }
 
 void ThermoYImpl::_temp_to_pres(torch::Tensor ivol, torch::Tensor temp,

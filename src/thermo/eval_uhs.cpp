@@ -10,6 +10,7 @@
 #include "h2_dissociation.hpp"
 #include "h2_dissociation_scalar.hpp"  // fused per-cell fast path
 #include "h2_rotation.h"
+#include "h2diss_fused.hpp"  // CUDA fused path
 #include "log_svp.hpp"
 #include "thermo.hpp"
 
@@ -207,6 +208,33 @@ bool h2diss_fused_ok(SpeciesThermo const& op, torch::Tensor const& temp,
          temp.scalar_type() == torch::kFloat64;
 }
 
+bool h2diss_fused_cuda_ok(SpeciesThermo const& op, torch::Tensor const& temp,
+                          torch::Tensor const& conc) {
+  for (auto const& f : op->czh()) {
+    if (!f.empty()) return false;
+  }
+  return h2diss_on(op) && op->fused_h2diss() && op->h2_diss_id() == 0 &&
+         op->vapor_ids().size() == 1 && op->cloud_ids().size() == 0 &&
+         conc.size(-1) == 1 && temp.is_cuda() &&
+         temp.scalar_type() == torch::kFloat64;
+}
+
+torch::Tensor h2diss_pack_cuda(torch::Tensor const& temp,
+                               torch::Tensor const& conc,
+                               SpeciesThermo const& op) {
+  auto vec = temp.sizes().vec();
+  vec.push_back(5);
+  H2dissFusedArgs a;
+  a.kind = H2dissFused::pack;
+  a.out = torch::empty(vec, temp.options());
+  a.rho = conc.select(-1, 0).contiguous();
+  a.x = temp.contiguous();
+  a.ab = h2diss_coeffs_cached(temp);
+  a.nH = op->h2_diss_nH(), a.nHe = op->h2_diss_nHe();
+  at::native::call_h2diss_fused(temp.device().type(), a);
+  return a.out;
+}
+
 namespace {
 
 //! One launch -> (..., 5) = [e_R, cv_R, cp_R, cz, cz_ddC] per cell.
@@ -267,6 +295,9 @@ torch::Tensor eval_cv_R(torch::Tensor temp, torch::Tensor conc,
   if (h2diss_fused_ok(op, temp, conc)) {  // reacting cv, one launch
     return h2diss_pack_fused(temp, conc, op).select(-1, 1).unsqueeze(-1);
   }
+  if (h2diss_fused_cuda_ok(op, temp, conc)) {
+    return h2diss_pack_cuda(temp, conc, op).select(-1, 1).unsqueeze(-1);
+  }
   auto cv_R_extra = torch::zeros_like(conc);
 
   // bundle iterator
@@ -306,6 +337,9 @@ torch::Tensor eval_cp_R(torch::Tensor temp, torch::Tensor conc,
                         SpeciesThermo const& op) {
   if (h2diss_fused_ok(op, temp, conc)) {  // reacting-gas Mayer cp, one launch
     return h2diss_pack_fused(temp, conc, op).select(-1, 2).unsqueeze(-1);
+  }
+  if (h2diss_fused_cuda_ok(op, temp, conc)) {
+    return h2diss_pack_cuda(temp, conc, op).select(-1, 2).unsqueeze(-1);
   }
   auto cp_R_extra = torch::zeros_like(conc);
 
@@ -349,6 +383,9 @@ torch::Tensor eval_czh(torch::Tensor temp, torch::Tensor conc,
     // (h2diss_fused_ok requires it unregistered) => Z_nonideal == 1.
     return h2diss_pack_fused(temp, conc, op).select(-1, 3).unsqueeze(-1);
   }
+  if (h2diss_fused_cuda_ok(op, temp, conc)) {
+    return h2diss_pack_cuda(temp, conc, op).select(-1, 3).unsqueeze(-1);
+  }
   auto cz = torch::zeros_like(conc);
   cz.narrow(-1, 0, op->vapor_ids().size()) = 1.;
 
@@ -387,6 +424,9 @@ torch::Tensor eval_czh_ddC(torch::Tensor temp, torch::Tensor conc,
     // product rule collapses: Z_nonideal == 1 (czh unregistered, checked) and
     // its ddC == 0, so d(Z_total)/dc = dcz_dc.
     return h2diss_pack_fused(temp, conc, op).select(-1, 4).unsqueeze(-1);
+  }
+  if (h2diss_fused_cuda_ok(op, temp, conc)) {
+    return h2diss_pack_cuda(temp, conc, op).select(-1, 4).unsqueeze(-1);
   }
   auto cz_ddC = torch::zeros_like(conc);
 
@@ -438,6 +478,10 @@ torch::Tensor eval_intEng_R(torch::Tensor temp, torch::Tensor conc,
     const double u0c = op->uref_R()[0] + kNasa9Tref * op->cref_R()[0];
     return (h2diss_pack_fused(temp, conc, op).select(-1, 0) + u0c)
         .unsqueeze(-1);
+  }
+  if (h2diss_fused_cuda_ok(op, temp, conc)) {
+    const double u0c = op->uref_R()[0] + kNasa9Tref * op->cref_R()[0];
+    return (h2diss_pack_cuda(temp, conc, op).select(-1, 0) + u0c).unsqueeze(-1);
   }
   auto intEng_R_extra = torch::zeros_like(conc);
 

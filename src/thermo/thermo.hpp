@@ -352,6 +352,14 @@ class ThermoYImpl : public torch::nn::Cloneable<ThermoYImpl> {
   void _pres_to_temp_fused(torch::Tensor pres, torch::Tensor ivol,
                            torch::Tensor& out) const;
 
+  //! CUDA fp64 fused-h2diss card (h2diss_fused_cuda_ok): VT->P, VT->U,
+  //! VT->cv, PVT->S, VU->T and PV->T as one kernel launch each, seeds on the
+  //! device, no host read (h2diss_fused.cu). False: not this case, the caller
+  //! takes the general path.
+  bool _h2diss_cuda(std::string const& ab,
+                    std::vector<torch::Tensor> const& args,
+                    torch::Tensor& out) const;
+
   //! ivol [kg/m^3] (..., 1 + ny), temp [K] -> pressure [Pa] (...)
   void _temp_to_pres(torch::Tensor ivol, torch::Tensor temp,
                      torch::Tensor& out) const;

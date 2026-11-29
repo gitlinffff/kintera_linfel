@@ -40,6 +40,14 @@ torch::Tensor h2diss_coeffs_cached(torch::Tensor const& like);
 //! float64.  One predicate for the eval_* hooks and ThermoY's Newton kernels.
 bool h2diss_fused_ok(SpeciesThermo const& op, torch::Tensor const& temp,
                      torch::Tensor const& conc);
+//! The same preconditions on a CUDA fp64 card: the fused path runs as one
+//! kernel launch per call (h2diss_fused.cu) instead of the torch chains.
+bool h2diss_fused_cuda_ok(SpeciesThermo const& op, torch::Tensor const& temp,
+                          torch::Tensor const& conc);
+//! CUDA: (..., 5) = [e_R, cv_R, cp_R, cz, cz_ddC] per cell, one launch.
+torch::Tensor h2diss_pack_cuda(torch::Tensor const& temp,
+                               torch::Tensor const& conc,
+                               SpeciesThermo const& op);
 
 torch::Tensor eval_entropy_R(torch::Tensor temp, torch::Tensor pres,
                              torch::Tensor conc, torch::Tensor stoich,

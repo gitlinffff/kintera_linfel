@@ -7,8 +7,8 @@
 // loop inside out -- one launch per solve, per-cell Newton -- and need the
 // physics as ONE scalar function body. This header is that body:
 // cp_R_of/h_R_of/s_R_of/speciate/eval, line-for-line the same math as
-// h2_dissociation.hpp, in double. NO torch, NO printf, header-only, host (CPU)
-// only.
+// h2_dissociation.hpp, in double. NO torch, NO printf, header-only; host and,
+// under nvcc, device (DISPATCH_MACRO; the CUDA fused path in h2diss_fused.cu).
 //
 // SINGLE SOURCE OF TRUTH for the NASA-9 coefficients: the caller passes `ab`,
 // the SAME (2,3,9) = [low|high][H2,H,He][coeff] block that
@@ -23,6 +23,7 @@
 // on a (T,c) grid (rtol 1e-12, atol 1e-9). Do NOT change the semantics here
 // without re-running it -- it is the transcription guard.
 
+#include <configure.h>  // DISPATCH_MACRO: host+device under nvcc, empty otherwise
 #include <kintera/constants.h>  // constants::Rgas (torch-free)
 
 #include <algorithm>  // std::min, std::max
@@ -44,32 +45,34 @@ constexpr double kTmin = 200.;
 //! where bisecting down from it outlasts max_iter. An unconverged in-range
 //! iterate is kept, so a cell that hit max_iter finishes on the next call.
 //! False for NaN.
-inline bool seed_ok(double T) { return T >= kTmin && T <= kTmax; }
+DISPATCH_MACRO inline bool seed_ok(double T) {
+  return T >= kTmin && T <= kTmax;
+}
 
 //! One species' NASA-9 coefficient row (9 doubles). The lnT overloads take a
 //! precomputed std::log(T) -- speciate() would otherwise evaluate the SAME
 //! log(T) five times per call. Bit-identical: same std::log value, just
 //! computed once.
-inline double cp_R_of(double const* a, double T) {
+DISPATCH_MACRO inline double cp_R_of(double const* a, double T) {
   return a[0] / (T * T) + a[1] / T + a[2] + a[3] * T + a[4] * (T * T) +
          a[5] * (T * T * T) + a[6] * (T * T * T * T);
 }
 //! h/R [K] -- ABSOLUTE (a[7] carries the formation enthalpy), so 2 h_H - h_H2 =
 //! D(T).
-inline double h_R_of(double const* a, double T, double lnT) {
+DISPATCH_MACRO inline double h_R_of(double const* a, double T, double lnT) {
   double T2 = T * T, T3 = T2 * T, T4 = T3 * T, T5 = T4 * T;
   return -a[0] / T + a[1] * lnT + a[2] * T + a[3] * T2 / 2 + a[4] * T3 / 3 +
          a[5] * T4 / 4 + a[6] * T5 / 5 + a[7];
 }
-inline double h_R_of(double const* a, double T) {
+DISPATCH_MACRO inline double h_R_of(double const* a, double T) {
   return h_R_of(a, T, std::log(T));
 }
-inline double s_R_of(double const* a, double T, double lnT) {
+DISPATCH_MACRO inline double s_R_of(double const* a, double T, double lnT) {
   double T2 = T * T, T3 = T2 * T, T4 = T3 * T;
   return -a[0] / (2 * T2) - a[1] / T + a[2] * lnT + a[3] * T + a[4] * T2 / 2 +
          a[5] * T3 / 3 + a[6] * T4 / 4 + a[8];
 }
-inline double s_R_of(double const* a, double T) {
+DISPATCH_MACRO inline double s_R_of(double const* a, double T) {
   return s_R_of(a, T, std::log(T));
 }
 
@@ -82,8 +85,8 @@ struct State {
 
 //! Faithful scalar copy of h2diss::speciate. `ab` is the (2,3,9) block; `cc` is
 //! the (already-clamped, in eval) molar conc of the lumped species [mol/m^3].
-inline State speciate(double temp, double cc, double nH, double nHe,
-                      double const* ab) {
+DISPATCH_MACRO inline State speciate(double temp, double cc, double nH,
+                                     double nHe, double const* ab) {
   int r = (temp >= 1000.) ? 1 : 0;  // torch: hot = (temp >= 1000.)
   double const* aH2 = ab + r * 27 + 0 * 9;
   double const* aH = ab + r * 27 + 1 * 9;
@@ -137,7 +140,7 @@ struct Result {
 //! eval() below still computes it via speciate(kTref,cc), as the torch path
 //! does; the fused Newton loops hoist THIS constant out of the iteration
 //! instead.
-inline double e0_ref(double nH, double nHe, double const* ab) {
+DISPATCH_MACRO inline double e0_ref(double nH, double nHe, double const* ab) {
   return speciate(kTref, 1.0, nH, nHe, ab).U;  // cc=1: c-independent
 }
 
@@ -146,8 +149,8 @@ inline double e0_ref(double nH, double nHe, double const* ab) {
 //! -- at 300 K dissociation is ~e^-70, so s0.U/cc is c-independent to ~1e-13
 //! rel (gated by tests/test_h2diss_scalar.cpp T0ReferenceIsCIndependent),
 //! far below ftol. Halves the per-iteration cost of the fused Newton kernels.
-inline Result eval(double temp, double c, double nH, double nHe,
-                   double const* ab, double e0) {
+DISPATCH_MACRO inline Result eval(double temp, double c, double nH, double nHe,
+                                  double const* ab, double e0) {
   double cc = std::max(c, 1e-30);
   State s = speciate(temp, cc, nH, nHe, ab);
 
@@ -181,12 +184,30 @@ inline Result eval(double temp, double c, double nH, double nHe,
 
 //! Faithful scalar copy of h2diss::eval (recomputes the T0 reference at the
 //! SAME cc, matching torch bit-for-bit; the transcription guard compares THIS).
-inline Result eval(double temp, double c, double nH, double nHe,
-                   double const* ab) {
+DISPATCH_MACRO inline Result eval(double temp, double c, double nH, double nHe,
+                                  double const* ab) {
   double cc = std::max(c, 1e-30);
   // reference the internal energy to kTref at the SAME c (continuity)
   State s0 = speciate(kTref, cc, nH, nHe, ab);
   return eval(temp, c, nH, nHe, ab, s0.U);
+}
+
+//! Scalar h2diss::entropy_R: S/R per mole of the lumped species, the ideal
+//! H2/H/He mixture at the equilibrium speciation,
+//! sum_i n_i (s_i/R - ln(n_i R T / P0)) / c; an n_i = 0 term adds 0.
+DISPATCH_MACRO inline double entropy_R(double temp, double c, double nH,
+                                       double nHe, double const* ab) {
+  double cc = std::max(c, 1e-30);
+  State s = speciate(temp, cc, nH, nHe, ab);
+  int r = (temp >= 1000.) ? 1 : 0;
+  double n[3] = {s.H2, s.H, s.He};
+  double sum = 0.;
+  for (int sp = 0; sp < 3; ++sp) {
+    if (!(n[sp] > 0.)) continue;
+    double p = n[sp] * constants::Rgas * temp / kP0;
+    sum += n[sp] * (s_R_of(ab + r * 27 + sp * 9, temp) - std::log(p));
+  }
+  return sum / cc;
 }
 
 //! Bracket state of one safeguarded Newton solve (see bracketed_step).
@@ -204,7 +225,8 @@ struct Bracket {
 //! dissociating gas jumps from the flat hot tail (cv ~ 2.75 R) across the
 //! latent peak to T < 0 and returns NaN, or cycles across the peak. A
 //! non-finite g (e.g. c == 0) is propagated, not bisected.
-inline double bracketed_step(double T, double g, double dgdT, Bracket& b) {
+DISPATCH_MACRO inline double bracketed_step(double T, double g, double dgdT,
+                                            Bracket& b) {
   if (!std::isfinite(g) || g == 0.) return T + g / dgdT;
   if (g > 0.)
     b.lo = T;
