@@ -44,6 +44,8 @@ bool h2diss_fused_ok(SpeciesThermo const& op, torch::Tensor const& temp,
 //! kernel launch per call (h2diss_fused.cu) instead of the torch chains.
 bool h2diss_fused_cuda_ok(SpeciesThermo const& op, torch::Tensor const& temp,
                           torch::Tensor const& conc);
+//! h2diss_scalar::e0_ref from the host coefficient block (as the CPU path).
+double h2diss_e0_host(double nH, double nHe);
 //! CUDA: (..., 5) = [e_R, cv_R, cp_R, cz, cz_ddC] per cell, one launch.
 torch::Tensor h2diss_pack_cuda(torch::Tensor const& temp,
                                torch::Tensor const& conc,

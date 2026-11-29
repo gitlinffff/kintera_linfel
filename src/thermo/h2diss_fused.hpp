@@ -32,7 +32,8 @@ struct H2dissFusedArgs {
   at::Tensor seed;      //!< (n) warm_vu / warm_pv, read if `warm`, written
   at::Tensor flag;      //!< int32 scratch: one failure count per call
   at::Tensor failures;  //!< int64 (3) ThermoY::failures(), row `row`
-  double nH = 0., nHe = 0., u0c = 0., ftol = 0., gas_floor = 0.;
+  //! e0: h2diss_scalar::e0_ref, computed once on the host as the CPU path does
+  double nH = 0., nHe = 0., e0 = 0., u0c = 0., ftol = 0., gas_floor = 0.;
   int max_iter = 0, row = 0;
   bool warm = false;
 };

@@ -786,6 +786,7 @@ bool ThermoYImpl::_h2diss_cuda(std::string const& ab,
   a.ab = h2diss_coeffs_cached(ivol);
   a.inv_mu = inv_mu, a.u0 = u0, a.cv0 = cv0;
   a.nH = options->h2_diss_nH(), a.nHe = options->h2_diss_nHe();
+  a.e0 = h2diss_e0_host(a.nH, a.nHe);
   a.u0c = options->uref_R()[0] + kNasa9Tref * options->cref_R()[0];
   a.ftol = options->ftol(), a.gas_floor = options->gas_floor();
   a.max_iter = options->max_iter();

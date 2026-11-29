@@ -208,6 +208,12 @@ bool h2diss_fused_ok(SpeciesThermo const& op, torch::Tensor const& temp,
          temp.scalar_type() == torch::kFloat64;
 }
 
+double h2diss_e0_host(double nH, double nHe) {
+  // the host copy of the same coefficient block: no device read
+  auto ab = h2diss_coeffs_cached(torch::empty({0}, torch::kFloat64));
+  return h2diss_scalar::e0_ref(nH, nHe, ab.data_ptr<double>());
+}
+
 bool h2diss_fused_cuda_ok(SpeciesThermo const& op, torch::Tensor const& temp,
                           torch::Tensor const& conc) {
   for (auto const& f : op->czh()) {
@@ -231,6 +237,7 @@ torch::Tensor h2diss_pack_cuda(torch::Tensor const& temp,
   a.x = temp.contiguous();
   a.ab = h2diss_coeffs_cached(temp);
   a.nH = op->h2_diss_nH(), a.nHe = op->h2_diss_nHe();
+  a.e0 = h2diss_e0_host(a.nH, a.nHe);
   at::native::call_h2diss_fused(temp.device().type(), a);
   return a.out;
 }
