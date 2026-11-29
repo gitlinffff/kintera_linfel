@@ -581,6 +581,27 @@ torch::Tensor eval_entropy_R(torch::Tensor temp, torch::Tensor pres,
       "Expected: ",
       ngas + ncloud, ", got: ", stoich.size(0));
 
+  // fused-h2diss (CPU): the lumped species is the only species and its
+  // entropy is the H2/H/He mixture's, h2diss_scalar::entropy_R per cell, one
+  // launch, instead of the torch chain (not bitwise to it: other op order)
+  if (h2diss_fused_ok(op, temp, conc)) {
+    auto ab_t = h2diss_coeffs_for(temp);
+    const double* ab = ab_t.data_ptr<double>();
+    const double nH = op->h2_diss_nH(), nHe = op->h2_diss_nHe();
+    auto T = temp.contiguous();
+    auto c = conc.select(-1, 0).contiguous();
+    auto out = torch::empty(temp.sizes(), temp.options());
+    const double* Tp = T.data_ptr<double>();
+    const double* cp = c.data_ptr<double>();
+    double* o = out.data_ptr<double>();
+    at::parallel_for(
+        0, T.numel(), /*grain_size=*/512, [&](int64_t lo, int64_t hi) {
+          for (int64_t i = lo; i < hi; ++i)
+            o[i] = h2diss_scalar::entropy_R(Tp[i], cp[i], nH, nHe, ab);
+        });
+    return out.unsqueeze(-1);
+  }
+
   //////////// Evaluate gas entropy ////////////
   auto conc_gas = conc.narrow(-1, 0, ngas);
 
