@@ -279,6 +279,37 @@ torch::Tensor h2diss_pack_fused(torch::Tensor const& temp,
   return out;
 }
 
+//! One launch -> (...) cz (field 3) or e_R (field 0) per cell: eval()'s
+//! cz = ntot / cc and e_R = U - e0 from the speciation alone, without the
+//! derivatives the other fields need (same expressions, same bits).
+torch::Tensor h2diss_field_fused(torch::Tensor const& temp,
+                                 torch::Tensor const& conc,
+                                 SpeciesThermo const& op, int field) {
+  auto ab_t = h2diss_coeffs_for(temp);
+  const double* ab = ab_t.data_ptr<double>();
+  const double nH = op->h2_diss_nH();
+  const double nHe = op->h2_diss_nHe();
+
+  auto T = temp.contiguous();
+  auto c = conc.select(-1, 0).contiguous();
+  auto out = torch::empty(temp.sizes(), temp.options());
+
+  const double* Tp = T.data_ptr<double>();
+  const double* cp = c.data_ptr<double>();
+  double* o = out.data_ptr<double>();
+  const int64_t n = T.numel();
+  const double e0 = h2diss_scalar::e0_ref(nH, nHe, ab);
+
+  at::parallel_for(0, n, /*grain_size=*/512, [&](int64_t lo, int64_t hi) {
+    for (int64_t i = lo; i < hi; ++i) {
+      double cc = std::max(cp[i], 1e-30);
+      auto s = h2diss_scalar::speciate(Tp[i], cc, nH, nHe, ab);
+      o[i] = field == 3 ? s.ntot / cc : s.U - e0;
+    }
+  });
+  return out;
+}
+
 // With H2 dissociation a gas partial pressure is c_j R T, not P x_j, and the
 // lumped species carries the entropy of its H2/H/He mixture.
 void h2diss_entropy(torch::Tensor& entropy_R, torch::Tensor const& temp,
@@ -388,7 +419,7 @@ torch::Tensor eval_czh(torch::Tensor temp, torch::Tensor conc,
   if (h2diss_fused_ok(op, temp, conc)) {
     // Z_total = Z_chem * Z_nonideal; czh() is unregistered on this fast path
     // (h2diss_fused_ok requires it unregistered) => Z_nonideal == 1.
-    return h2diss_pack_fused(temp, conc, op).select(-1, 3).unsqueeze(-1);
+    return h2diss_field_fused(temp, conc, op, 3).unsqueeze(-1);
   }
   if (h2diss_fused_cuda_ok(op, temp, conc)) {
     return h2diss_pack_cuda(temp, conc, op).select(-1, 3).unsqueeze(-1);
@@ -483,8 +514,7 @@ torch::Tensor eval_intEng_R(torch::Tensor temp, torch::Tensor conc,
     // matches the torch h2diss branch below: uref + T0*cref + e_R (e_R == 0 at
     // T0 = kNasa9Tref; uref_R already offset to T=0 by ThermoY::reset).
     const double u0c = op->uref_R()[0] + kNasa9Tref * op->cref_R()[0];
-    return (h2diss_pack_fused(temp, conc, op).select(-1, 0) + u0c)
-        .unsqueeze(-1);
+    return (h2diss_field_fused(temp, conc, op, 0) + u0c).unsqueeze(-1);
   }
   if (h2diss_fused_cuda_ok(op, temp, conc)) {
     const double u0c = op->uref_R()[0] + kNasa9Tref * op->cref_R()[0];
