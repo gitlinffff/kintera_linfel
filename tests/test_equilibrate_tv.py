@@ -203,10 +203,11 @@ def rel(a, b):
 # --------------------------------------------------------------------------------------------------
 # the kernel (the only place that names its API; the signature is agreed with step 3)
 # --------------------------------------------------------------------------------------------------
-def _kernel(op, T, c0):
-    """Equilibrium concentrations and the per-cell diag from the TV kernel."""
-    c = c0.clone()
-    diag = kintera.equilibrate_tv(op, T, c)  # AttributeError until the kernel exists
+def _kernel(op, S, T, c):
+    """TV equilibrium in place on c (S, T, c on one device); returns (c, per-cell diag).
+    Mirrors relative_humidity(temp, conc, stoich, op): the stoichiometry is passed in, so a call
+    copies nothing to the device."""
+    diag = kintera.equilibrate_tv(T, c, S, op)  # AttributeError until the kernel exists
     return c, diag
 
 
@@ -278,15 +279,17 @@ def test_route_api_exists():
 def test_route_one_launch_no_host_read():
     op, S = load(DECK)
     T, c, c0 = driver_states("cuda")
-    _kernel(op, T, c0)  # warm-up: tables
+    S = S.cuda()
+    _kernel(op, S, T, c0.clone())  # warm-up: tables
+    cc = c0.clone()
     torch.cuda.synchronize()
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                             torch.profiler.ProfilerActivity.CUDA]) as prof:
-        _kernel(op, T, c0)
+        _kernel(op, S, T, cc)
     ev = prof.key_averages()
     launches = sum(e.count for e in ev if e.key.startswith("cudaLaunchKernel"))
     reads = sum(e.count for e in ev if e.key in HOST_READS or e.key.startswith("cudaMemcpy"))
-    assert launches <= 1, launches  # the clone of c0 is a device copy, not a launch counted here
+    assert launches <= 1, launches
     assert reads == 0, reads
 
 
@@ -295,7 +298,7 @@ def test_kernel_matches_reference(device):
     op, S = load(DECK)
     T, c, c0 = driver_states(device)
     lnK = log_k(op, S, T)
-    ck, diag = _kernel(op, T, c0)
+    ck, diag = _kernel(op, S.to(device), T, c0.clone())
     assert (diag >= 0).all()
     ce = reference_tv(T, c0, S, lnK)
     assert rel(ck, ce) <= 1e-12
@@ -307,8 +310,8 @@ def test_kernel_matches_reference(device):
 def test_kernel_cpu_matches_cuda():
     op, S = load(DECK)
     T, c, c0 = driver_states("cpu")
-    ck, _ = _kernel(op, T, c0)
-    cg, _ = _kernel(op, T.cuda(), c0.cuda())
+    ck, _ = _kernel(op, S, T, c0.clone())
+    cg, _ = _kernel(op, S.cuda(), T.cuda(), c0.cuda())
     assert rel(cg.cpu(), ck) <= 1e-12
 
 
@@ -322,7 +325,7 @@ def test_kernel_agrees_with_driver_secant(kftol, bound, monkeypatch):
     T, c, c0 = driver_states()
     x, _, bad = g.equil_TV(T, c)
     op, S = load(DECK)
-    ck, diag = _kernel(op, T, c0)
+    ck, diag = _kernel(op, S, T, c0.clone())
     assert not bad.any() and (diag >= 0).all()
     assert rel(x, ck / ck.sum(-1, keepdim=True)) <= bound
 
@@ -334,7 +337,7 @@ def test_kernel_generic_cards(tmp_path, text, name):
     nsp = S.shape[0]
     c0 = torch.full((T.numel(), nsp), 0.25)
     lnK = log_k(op, S, T)
-    ck, diag = _kernel(op, T, c0)
+    ck, diag = _kernel(op, S, T, c0.clone())
     assert (diag >= 0).all()
     assert rel(ck, reference_tv(T, c0, S, lnK)) <= 1e-12
 
@@ -344,7 +347,7 @@ def test_kernel_failed_cell_left_untouched():
     op, S = load(DECK)
     T = torch.tensor([3000., 3000.])
     c0 = torch.tensor([[1., 1., 0.], [1., 0., 0.]])
-    ck, diag = _kernel(op, T, c0)
+    ck, diag = _kernel(op, S, T, c0.clone())
     assert diag[0] >= 0 and diag[1] < 0
     assert torch.equal(ck[1], c0[1])
 
@@ -360,4 +363,4 @@ reactions:
 """, "cond.yaml")
     op, S = load(card)
     with pytest.raises(RuntimeError, match="gas"):
-        _kernel(op, torch.tensor([300.]), torch.tensor([[1., 0.1, 0.]]))
+        _kernel(op, S, torch.tensor([300.]), torch.tensor([[1., 0.1, 0.]]))
