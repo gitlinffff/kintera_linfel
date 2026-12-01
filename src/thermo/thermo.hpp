@@ -324,6 +324,8 @@ class ThermoYImpl : public torch::nn::Cloneable<ThermoYImpl> {
   //! options with which this `ThermoY` was constructed
   ThermoOptions options;
   bool uv_partitionable = false;
+  //! one reaction whose species are all gases: VU->T by equilibrate_uv_single
+  bool uv_single = false;
   //! chosen by reset() from the options only; solve_mode is read per call
   SolvePlan temp_plan = SolvePlan::newton, pres_plan = SolvePlan::newton;
   SolveMode solve_mode = SolveMode::automatic;

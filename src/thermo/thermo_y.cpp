@@ -102,6 +102,11 @@ void ThermoYImpl::reset() {
     }
     if (vapor_count != 1 || cloud_count != 1) uv_partitionable = false;
   }
+  // one gas-only reaction (H2 part 2, step 4): a Newton in T over the TV
+  // equilibrium replaces the KKT route under uv_solver auto
+  uv_single = reactions.size() == 1;
+  for (int i = options->vapor_ids().size(); i < (int)nspecies && uv_single; ++i)
+    if (stoich_values[i][0] != 0.) uv_single = false;
 
   if (options->verbose()) {
     std::cout << "[ThermoY] stoichiometry matrix: " << std::endl;
@@ -305,6 +310,7 @@ torch::Tensor ThermoYImpl::forward(torch::Tensor rho, torch::Tensor intEng,
   TORCH_CHECK(uv_solver != 2 || uv_partitionable,
               "UV partition solver requires disjoint vapor-cloud reactions");
   if (!uv_partitionable) uv_solver = 0;
+  if (options->uv_solver() == "auto" && uv_single) uv_solver = 3;
 
   auto intEng_offset = u0 / inv_mu;  // J/kg -> J/mol
   auto cv_const = cv0 / inv_mu;      // J/(kg K) -> J/(mol K)

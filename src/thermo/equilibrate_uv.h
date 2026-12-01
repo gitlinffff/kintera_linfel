@@ -16,6 +16,7 @@
 
 #include <kintera/utils/user_funcs.hpp>
 
+#include "equilibrate_tv.h"
 #include "nasa9_table.h"
 #include "svp_eval.h"
 
@@ -59,6 +60,23 @@ DISPATCH_MACRO void add_nasa9(double const* nasa9, int nspecies, int i, T t,
                               T* u, T* cv) {
   double g, dg;
   if (nasa9 == nullptr || !nasa9_eval(nasa9, nspecies, i, t, &g, &dg)) return;
+  *u += constants::Rgas * g;
+  *cv += constants::Rgas * dg;
+}
+
+// add_nasa9 on the NASA-9 polynomial itself instead of the 1 K Hermite table:
+// the u of VT->U (eval_uhs.cpp) to round-off. Outside [kN9TabLo, kN9TabHi] cp
+// is held at the nearer end, as nasa9_eval and VT->U do.
+template <typename T>
+DISPATCH_MACRO void add_nasa9_poly(double const* nasa9, int i, T t, T* u,
+                                   T* cv) {
+  if (nasa9 == nullptr) return;
+  double const* row = nasa9 + kN9Row * i;
+  if (row[18] <= 0.) return;
+  double tc = t < kN9TabLo ? kN9TabLo : (t > kN9TabHi ? kN9TabHi : t);
+  double g, dg;
+  nasa9_poly(row, tc, &g, &dg);
+  g += dg * (t - tc);
   *u += constants::Rgas * g;
   *cv += constants::Rgas * dg;
 }
@@ -262,6 +280,200 @@ DISPATCH_MACRO int equilibrate_uv_partition(
   return status;
 }
 
+//! The state of one gas-only reaction at temperature t: conc = the TV
+//! equilibrium from `base` (equilibrate_tv, step 2), the energy E = sum u_i c_i
+//! and its derivative along the equilibrium, dE/dT = sum cv_i c_i +
+//! (sum u_i s_i) dxi/dT. dxi/dT is implicit differentiation of the one mass
+//! action F(xi, T) = sum nu_i ln c_i - lnKc(T) = 0 (nu = -s): F_xi = -sum
+//! s_i^2 / c_i, F_T = -dlnKc/dT, so dxi/dT = -(dlnKc/dT) / sum s_i^2 / c_i
+//! (zero when a reacting species is absent). False when equilibrate_tv fails
+//! or a value is not finite.
+template <typename T>
+DISPATCH_MACRO bool single_uv_state(
+    T t, T* conc, T const* base, T const* stoich, int nspecies, int ngas,
+    T const* intEng_offset, T const* cv_const, user_func1 const* logsvp_func,
+    user_func1 const* logsvp_func_ddT, int const* svp_kind,
+    double const* svp_params, user_func2 const* intEng_R_extra,
+    user_func2 const* cv_R_extra, double const* nasa9, char* work, T* energy,
+    T* derivative, T* scale, int* tv_iter) {
+  for (int i = 0; i < nspecies; ++i) conc[i] = base[i];
+  T tv_diag[1];
+  int it = 64;
+  // round-off tolerance: the closed form (A <=> 2 B) is exact anyway; the
+  // generic one-reaction Newton must also converge to round-off here
+  float tv_eps = 64. * std::numeric_limits<T>::epsilon();
+  if (equilibrate_tv(tv_diag, conc, t, stoich, nspecies, 1, ngas, logsvp_func,
+                     svp_kind, svp_params, tv_eps, &it, work) != 0)
+    return false;
+  *tv_iter += it;
+
+  T e = 0., cv = 0., eu = 0., inv = 0., terms = 0.;
+  for (int i = 0; i < nspecies; ++i) {
+    T u = intEng_offset[i] + cv_const[i] * t;
+    T c = cv_const[i];
+    if (intEng_R_extra[i]) u += intEng_R_extra[i](t, conc[i]) * constants::Rgas;
+    if (cv_R_extra[i]) c += cv_R_extra[i](t, conc[i]) * constants::Rgas;
+    add_nasa9_poly(nasa9, i, t, &u, &c);
+    e += u * conc[i];
+    terms += fabs(u) * conc[i];
+    cv += c * conc[i];
+    T s = stoich[i];  // nreaction = 1: column 0
+    if (s != 0.) {
+      eu += u * s;
+      inv += s * s / conc[i];  // +inf for an absent species: dxi/dT = 0
+    }
+  }
+  T dnu = 0.;
+  for (int i = 0; i < nspecies; ++i) dnu -= stoich[i];
+  T dlnkc =
+      eval_logsvp_ddT(svp_kind[0], svp_params, logsvp_func_ddT[0], t) - dnu / t;
+  T dxi = inv > 0. && std::isfinite(inv) ? -dlnkc / inv : T(0.);
+  *energy = e;
+  *derivative = cv + eu * dxi;
+  *scale = terms;
+  return std::isfinite(e) && std::isfinite(*derivative) && *derivative > 0.;
+}
+
+/*!
+ * \brief UV equilibrium of one gas-only reaction (H2 part 2, step 4)
+ *
+ * Replaces the KKT route for a deck with exactly one reaction, all of whose
+ * species are gases. Unknown: T. For a trial T the extent comes from the TV
+ * equilibrium (equilibrate_tv, unchanged), and the energy E(T) along that
+ * equilibrium increases with T. E(T) = h0 is solved by Newton with the
+ * analytic dE/dT of single_uv_state, safeguarded by a bracket (lower, upper)
+ * grown by halving/doubling T, with bisection as in rtsafe. Converged when
+ * |E - h0| <= 64 eps max(1, |h0| + sum |u_i| c_i), after up to two more Newton
+ * steps there, unless the step is already below 2 eps T. u is the NASA-9
+ * polynomial (add_nasa9_poly), the u of VT->U, not the 1 K table: ln Kc turns
+ * its 1e-13 in T into 1e-10 at 200 K. On success conc and temp hold the
+ * equilibrium, gain is zero (no active reaction), diag[0] = outer iterations,
+ * *max_iter = outer iterations and 0 is returned; otherwise conc and temp are
+ * restored and the caller falls back to KKT.
+ */
+template <typename T, PoolBackend Backend = PoolBackend::Shared>
+DISPATCH_MACRO int equilibrate_uv_single(
+    T* gain, T* diag, T* temp, T* conc, T h0, T const* stoich, int nspecies,
+    int ngas, T const* intEng_offset, T const* cv_const,
+    user_func1 const* logsvp_func, user_func1 const* logsvp_func_ddT,
+    int const* svp_kind, double const* svp_params,
+    user_func2 const* intEng_R_extra, user_func2 const* cv_R_extra,
+    int* max_iter, int* nactive, char* work, double const* nasa9) {
+  size_t mark = pool_mark<Backend>(work);
+  T* base = (T*)pmalloc<Backend>(work, nspecies * sizeof(T));
+  for (int i = 0; i < nspecies; ++i) base[i] = conc[i];
+  T t0 = *temp;
+  int tv_iter = 0;
+
+  T energy = 0., derivative = 0., scale = 0.;
+  bool valid = single_uv_state(
+      t0, conc, base, stoich, nspecies, ngas, intEng_offset, cv_const,
+      logsvp_func, logsvp_func_ddT, svp_kind, svp_params, intEng_R_extra,
+      cv_R_extra, nasa9, work, &energy, &derivative, &scale, &tv_iter);
+
+  // |E - h0| at round-off: 64 eps (|h0| + sum |u_i| c_i)
+  auto tolerance_of = [&](T terms) {
+    terms += fabs(h0);
+    return T(64.) * std::numeric_limits<T>::epsilon() *
+           (terms > 1. ? terms : T(1.));
+  };
+
+  // Bracket the root when the start is off (halving or doubling T), then
+  // Newton safeguarded as rtsafe: bisect when the step leaves the bracket or
+  // does not halve the step before last. Inside the tolerance up to two more
+  // Newton steps take T to round-off, since ln Kc amplifies dT by T dlnKc/dT.
+  T residual = energy - h0, d = derivative, current = t0;
+  int iterations = 1, polish = 0;
+  T tolerance = valid ? tolerance_of(scale) : T(0.);
+  T lower = t0, upper = t0, e2 = 0., d2 = 0., s2 = 0.;
+  bool bracketed = false;
+  if (valid && fabs(residual) > tolerance) {
+    for (int step = 0; step < 64 && valid; ++step) {
+      T candidate = residual > 0. ? lower * 0.5 : upper * 2.;
+      if (!(candidate > 0.) || !std::isfinite(candidate)) break;
+      if (!single_uv_state(
+              candidate, conc, base, stoich, nspecies, ngas, intEng_offset,
+              cv_const, logsvp_func, logsvp_func_ddT, svp_kind, svp_params,
+              intEng_R_extra, cv_R_extra, nasa9, work, &e2, &d2, &s2, &tv_iter))
+        break;
+      if (residual > 0.) {
+        if (e2 > h0) upper = candidate;
+        lower = candidate;
+        bracketed = e2 <= h0;
+      } else {
+        if (e2 < h0) lower = candidate;
+        upper = candidate;
+        bracketed = e2 >= h0;
+      }
+      if (bracketed) break;
+    }
+    // conc follows the bracket ends now; the loop below evaluates before it
+    // can succeed (|residual| > tolerance here), or conc is restored
+    valid = bracketed;
+  }
+
+  int search_iter = *max_iter > 64 ? *max_iter : 64;
+  T dx_old = upper - lower, dx = dx_old;
+  while (valid && iterations < search_iter) {
+    bool close = fabs(residual) <= tolerance;
+    if (close && polish == 2) break;
+    T step = residual / d;
+    T candidate = current - step;
+    bool newton = std::isfinite(candidate) && candidate > 0.;
+    if (bracketed)
+      newton = newton && candidate > lower && candidate < upper &&
+               fabs(2. * step) <= fabs(dx_old);
+    if (!newton) {
+      if (close || !bracketed) break;
+      candidate = lower + 0.5 * (upper - lower);
+    }
+    if (close) {
+      // T at round-off: no further step
+      if (fabs(step) <= 2. * std::numeric_limits<T>::epsilon() * current) break;
+      ++polish;
+    }
+    if (candidate == current) break;
+    if (!single_uv_state(candidate, conc, base, stoich, nspecies, ngas,
+                         intEng_offset, cv_const, logsvp_func, logsvp_func_ddT,
+                         svp_kind, svp_params, intEng_R_extra, cv_R_extra,
+                         nasa9, work, &e2, &d2, &s2, &tv_iter)) {
+      // a polishing step may stop here; conc must follow current again
+      valid = close && single_uv_state(current, conc, base, stoich, nspecies,
+                                       ngas, intEng_offset, cv_const,
+                                       logsvp_func, logsvp_func_ddT, svp_kind,
+                                       svp_params, intEng_R_extra, cv_R_extra,
+                                       nasa9, work, &e2, &d2, &s2, &tv_iter);
+      break;
+    }
+    dx_old = dx;
+    dx = candidate - current;
+    current = candidate;
+    residual = e2 - h0;
+    d = d2;
+    if (residual < 0.)
+      lower = current;
+    else
+      upper = current;
+    tolerance = tolerance_of(s2);
+    ++iterations;
+  }
+
+  int status = valid && fabs(residual) <= tolerance ? 0 : -1;
+  gain[0] = 0.;
+  *nactive = 0;
+  if (status == 0) {
+    *temp = current;
+    diag[0] = iterations;
+    *max_iter = iterations;
+  } else {
+    for (int i = 0; i < nspecies; ++i) conc[i] = base[i];
+    *temp = t0;
+  }
+  pfree<Backend>(base);
+  pool_rewind<Backend>(work, mark);
+  return status;
+}
+
 /*!
  * \brief Calculate thermodynamic equilibrium at fixed volume and internal
  * energy
@@ -341,6 +553,17 @@ DISPATCH_MACRO int equilibrate_uv(
       diag[0] = -100.;
       return 1;  // error: negative heat capacity
     }
+  }
+
+  // one gas-only reaction (ThermoY picks code 3): a Newton in T over the TV
+  // equilibrium; on failure the KKT route below, from the same state
+  if (uv_solver == 3) {
+    if (equilibrate_uv_single<T, Backend>(
+            gain, diag, temp, conc, h0, stoich, nspecies, ngas, intEng_offset,
+            cv_const, logsvp_func, logsvp_func_ddT, svp_kind, svp_params,
+            intEng_R_extra, cv_R_extra, max_iter, nactive, work, nasa9) == 0)
+      return 0;
+    uv_solver = 0;
   }
 
   if (uv_solver != 0) {
