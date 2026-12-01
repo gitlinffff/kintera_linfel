@@ -53,6 +53,11 @@ struct ThermoTables {
   // on NASA-9 species). Undefined without the flag.
   at::Tensor nasa9_row, nasa9_uv, nasa9_offset, nasa9_lin;
   bool nasa9_vu = false;  // VU->T runs the fused kernel: no intEng_R_extra
+  // frozen VT->U, VT->cv, PVT->S as one per-cell call (nasa9_frozen.h): FP64
+  // (nsp, kN9Fz) constants; nasa9_fz_ok when no extra function, use_h2_cp or
+  // use_h2_dissociation touches them (clouds and copies are checked per call)
+  at::Tensor nasa9_fz;
+  bool nasa9_fz_ok = false;
   FuncTable logsvp, logsvp_ddT, intEng_extra, intEng_extra_ddT, cp_R_extra, czh,
       czh_ddC, entropy_extra, h2_entropy;  // intEng_extra has H2's
 };

@@ -18,6 +18,7 @@
 
 #include "eval_uhs.hpp"
 #include "h2_rotation.h"
+#include "nasa9_frozen.h"
 #include "nasa9_table.h"
 #include "nucleation.hpp"
 
@@ -119,7 +120,7 @@ inline std::shared_ptr<ThermoTables> species_tables(SpeciesThermo const& op,
     if (h2 < (int)u.size()) u[h2] = "h2_rot_" + op->h2_cp_mode();
   }
   if (op->use_nasa9_cp() && op->has_nasa9()) {  // the UV solver's NASA-9 rows
-    int skip = h2 < (int)u.size() ? h2 : nsp;  // h2_rot wins (eval_uhs)
+    int skip = h2 < (int)u.size() ? h2 : nsp;   // h2_rot wins (eval_uhs)
     std::vector<double> row(nsp * 19, 0.), off(nsp, 0.);
     for (int i = 0; i < nsp; ++i) {
       if (i == skip || i >= (int)op->nasa9_low().size() ||
@@ -139,8 +140,8 @@ inline std::shared_ptr<ThermoTables> species_tables(SpeciesThermo const& op,
       double p = a[5] / 4 + c * a[6] / 5;  // h0 = h(T0)/R
       double h0 = -a[0] / c + a[1] * std::log(c) + a[7] +
                   c * (a[2] + c * (a[3] / 2 + c * (a[4] / 3 + c * p)));
-      off[i] = (op->uref_R()[i] + c * op->cref_R()[i] - h0 + c) *
-               constants::Rgas;
+      off[i] =
+          (op->uref_R()[i] + c * op->cref_R()[i] - h0 + c) * constants::Rgas;
     }
     // the 1 K Hermite cells of g = h/R - T after the rows (nasa9_table.h)
     row.resize(nsp * kN9Row + 4L * nsp * kN9Cells, 0.);
@@ -177,6 +178,23 @@ inline std::shared_ptr<ThermoTables> species_tables(SpeciesThermo const& op,
     bool extra = false;
     for (auto const& s : u) extra |= !s.empty();
     t->nasa9_vu = !extra;
+    // constants of the frozen U, cv, S cell (nasa9_frozen.h)
+    std::vector<double> fz(kN9Fz * nsp, 0.);
+    for (int i = 0; i < nsp; ++i) {
+      double uref = op->uref_R()[i], cref = op->cref_R()[i];
+      double sref = op->sref_R()[i], *k = fz.data() + kN9Fz * i;
+      k[0] = uref + kN9T0 * cref, k[3] = uref, k[4] = cref, k[5] = sref;
+      if (!(row[kN9Row * i + 18] > 0.)) continue;
+      double h0, cp0, s0;
+      nasa9_h_cp_s(row.data() + kN9Row * i, kN9T0, &h0, &cp0, &s0);
+      k[1] = h0, k[2] = sref + (cref + 1.) * std::log(kN9T0) - s0;
+    }
+    t->nasa9_fz =
+        torch::tensor(fz, o.dtype(torch::kFloat64)).view({nsp, kN9Fz});
+    bool sextra = false;
+    for (auto const& s : op->entropy_R_extra()) sextra |= !s.empty();
+    t->nasa9_fz_ok =
+        !extra && !sextra && !op->use_h2_cp() && !op->use_h2_dissociation();
   }
   t->intEng_extra = ft(u, 2), t->intEng_extra_ddT = ft(u, 2, "_ddT");
   t->h2_entropy = ft(s, 2), t->cp_R_extra = ft(op->cp_R_extra(), 2);
@@ -413,6 +431,13 @@ class ThermoYImpl : public torch::nn::Cloneable<ThermoYImpl> {
   //! h2diss_fused_ok().
   void _pres_to_temp_fused(torch::Tensor pres, torch::Tensor ivol,
                            torch::Tensor& out) const;
+
+  //! use-nasa9-cp card without extra functions, clouds or copies: VT->U,
+  //! VT->cv and PVT->S as one per-cell call (nasa9_frozen.h) on contiguous
+  //! cells. False: not this case, the caller takes the general path.
+  bool _nasa9_frozen(std::string const& ab,
+                     std::vector<torch::Tensor> const& args,
+                     torch::Tensor& out) const;
 
   //! ivol [kg/m^3] (..., 1 + ny), temp [K] -> pressure [Pa] (...)
   void _temp_to_pres(torch::Tensor ivol, torch::Tensor temp,

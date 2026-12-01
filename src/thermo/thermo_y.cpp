@@ -16,6 +16,7 @@
 #include "h2_dissociation_scalar.hpp"  // fused per-cell scalar EOS
 #include "h2_rotation.h"
 #include "log_svp.hpp"
+#include "nasa9_frozen.hpp"
 #include "thermo.hpp"
 #include "thermo_dispatch.hpp"
 #include "thermo_formatter.hpp"
@@ -214,6 +215,7 @@ void ThermoYImpl::compute_into(std::string ab,
         "mass fraction size mismatch");
   }
   if (ab == "VU->T" || ab == "PV->T") _counter(args[0].device());
+  if (_nasa9_frozen(ab, args, out)) return;
 
   if (ab == "V->Y") {
     _ivol_to_yfrac(args[0], out);
@@ -773,6 +775,43 @@ void ThermoYImpl::_pres_to_temp_fused(torch::Tensor pres, torch::Tensor ivol,
   failures()[2].add_(nbad.load() > 0 ? 1 : 0);  // as solve(): one per call
   warm_pv.resize_({n});
   warm_pv.copy_(seed_t);
+}
+
+bool ThermoYImpl::_nasa9_frozen(std::string const& ab,
+                                std::vector<torch::Tensor> const& args,
+                                torch::Tensor& out) const {
+  Nasa9FrozenArgs a;
+  if (ab == "VT->U") {
+    a.kind = Nasa9Frozen::intEng, a.ivol = args[0], a.temp = args[1];
+  } else if (ab == "VT->cv") {
+    a.kind = Nasa9Frozen::cv, a.ivol = args[0], a.temp = args[1];
+  } else if (ab == "PVT->S") {
+    a.kind = Nasa9Frozen::entropy, a.pres = args[0], a.ivol = args[1];
+    a.temp = args[2];
+  } else {
+    return false;
+  }
+  if (!options->cloud_ids().empty() || !options->copy_cols().empty())
+    return false;
+  auto t = tables_for(options, a.ivol);
+  if (!t->nasa9_fz_ok || !t->inv_mu.defined()) return false;
+  // the kernel's cell layout; anything else takes the general path
+  auto same = [&](torch::Tensor const& x) {
+    return x.is_contiguous() && x.sizes() == out.sizes() &&
+           x.scalar_type() == out.scalar_type() && x.device() == out.device();
+  };
+  if (!out.is_contiguous() || !same(a.temp) ||
+      (a.pres.defined() && !same(a.pres)))
+    return false;
+  if (!a.ivol.is_contiguous() || a.ivol.dim() != out.dim() + 1 ||
+      a.ivol.sizes().slice(0, out.dim()) != out.sizes() ||
+      a.ivol.size(-1) != t->inv_mu.size(0) ||
+      a.ivol.scalar_type() != out.scalar_type() ||
+      a.ivol.device() != out.device())
+    return false;
+  a.out = out, a.inv_mu = t->inv_mu, a.rows = t->nasa9_row, a.fz = t->nasa9_fz;
+  at::native::call_nasa9_frozen(out.device().type(), a);
+  return true;
 }
 
 void ThermoYImpl::_temp_to_pres(torch::Tensor ivol, torch::Tensor temp,
