@@ -7,6 +7,14 @@
 // base
 #include <configure.h>
 
+// kintera
+#include <kintera/constants.h>
+#include <kintera/utils/alloc.h>
+
+#include <kintera/utils/user_funcs.hpp>
+
+#include "svp_eval.h"
+
 namespace kintera {
 
 //! Internal solver math of the TV equilibrium of gas-only reactions (H2 part 2,
@@ -359,4 +367,116 @@ DISPATCH_MACRO inline int many_reactions(T const* c0, T const* stoich,
 }
 
 }  // namespace tv_detail
+
+//! Scratch values (of T) one cell needs; up to kTVStack they live on the stack
+constexpr int kTVStack = 96;
+
+DISPATCH_MACRO inline int equilibrate_tv_scratch(int nspecies, int nreaction) {
+  return nspecies + nreaction +
+         (nreaction == 1 ? nspecies
+                         : tv_detail::many_work_size(nspecies, nreaction));
+}
+
+//! Pool bytes per cell for the CUDA launch: 0 when the scratch fits the stack
+template <typename T>
+size_t equilibrate_tv_space(int nspecies, int nreaction) {
+  int n = equilibrate_tv_scratch(nspecies, nreaction);
+  return n <= kTVStack ? 0 : pool_allocation_bytes(n * sizeof(T));
+}
+
+/*!
+ * \brief Equilibrium of gas-only reactions at given temperature and volume
+ *
+ * Solves sum_i nu_ij ln(c_i R T) = lnK_j(T) for every reaction j, with
+ * c = c0 + S xi (nu = -stoich), lnK_j from the reaction's rate-constant through
+ * the same eval_logsvp as equilibrate_tp. One reaction: the quadratic closed
+ * form when it applies, else Newton safeguarded by bisection inside the
+ * positivity bracket; several: one-reaction sweeps, then a Newton polish
+ * (Cholesky). Per-cell conventions as in equilibrate_tp.
+ *
+ * \param[out] diag            diag[0] = iterations, or -(100 status + iter)
+ * \param[in,out] conc         molar concentrations [mol/m^3], nspecies values,
+ *                              updated in place; left untouched on failure
+ * \param[in] temp             temperature [K]
+ * \param[in] stoich           [nspecies x nreaction] stoichiometry, row-major
+ * \param[in] nspecies         number of species
+ * \param[in] nreaction        number of reactions
+ * \param[in] ngas             number of gas species (the first ngas)
+ * \param[in] logsvp_func      per-reaction named lnK functions (kind 0)
+ * \param[in] svp_kind         per-reaction lnK kind (0 named, 1 ideal,
+ *                              2 antoine)
+ * \param[in] svp_params       per-reaction lnK parameters, KSVP_NPARAM each
+ * \param[in] logsvp_eps       tolerance on |F_j| (ln units)
+ * \param[in,out] max_iter     iteration cap in; iterations used out
+ * \param[in] work             CUDA pool scratch (equilibrate_tv_space bytes)
+ * \return 0 converged; 1 invalid input (non-positive or non-finite T,
+ *         negative concentration, bad dimensions, a reacting condensed
+ *         species); 2 empty positivity bracket (a needed species absent);
+ *         3 singular Newton matrix; 20 no convergence
+ */
+template <typename T>
+DISPATCH_MACRO int equilibrate_tv(T* diag, T* conc, T temp, T const* stoich,
+                                  int nspecies, int nreaction, int ngas,
+                                  user_func1 const* logsvp_func,
+                                  int const* svp_kind, double const* svp_params,
+                                  float logsvp_eps, int* max_iter,
+                                  char* work = nullptr) {
+  diag[0] = -100.;  // invalid input unless overwritten below
+  if (!(temp > 0.) || !std::isfinite(temp)) return 1;
+  if (nspecies <= 0 || nreaction <= 0 || ngas < 1 || ngas > nspecies) return 1;
+  for (int i = 0; i < nspecies; ++i)
+    if (!(conc[i] >= 0.) || !std::isfinite(conc[i])) return 1;
+  if (!tv_detail::gas_only(stoich, nspecies, nreaction, ngas)) return 1;
+
+  int need = equilibrate_tv_scratch(nspecies, nreaction);
+  T stack_buf[kTVStack];
+  T* buf = stack_buf;
+  bool pooled = need > kTVStack;
+  size_t mark = 0;
+  if (pooled) {
+    mark = pool_mark(work);
+    buf = (T*)pmalloc(work, need * sizeof(T));
+  }
+  T* cout = buf;
+  T* lnkc = cout + nspecies;
+  T* scr = lnkc + nreaction;
+
+  T log_RT = log(constants::Rgas * temp);
+  for (int j = 0; j < nreaction; ++j) {
+    T lnK = eval_logsvp(svp_kind[j], svp_params + j * KSVP_NPARAM,
+                        logsvp_func[j], temp);
+    lnkc[j] = tv_detail::log_kc<T>(lnK, stoich, nspecies, nreaction, j, log_RT);
+  }
+
+  T tol = logsvp_eps;
+  int st =
+      nreaction == 1
+          ? tv_detail::one_reaction(conc, stoich, nspecies, nreaction, 0,
+                                    lnkc[0], cout, scr, *max_iter, tol)
+          : tv_detail::many_reactions(conc, stoich, nspecies, nreaction, lnkc,
+                                      cout, scr, *max_iter, *max_iter, tol);
+  int status = 0, n_iter = 0;
+  if (st >= 0) {
+    n_iter = st;
+    for (int i = 0; i < nspecies; ++i) conc[i] = cout[i];
+  } else if (st == tv_detail::kBadInput) {
+    status = 1;
+  } else if (st == tv_detail::kEmptyBracket) {
+    status = 2;
+  } else if (st == tv_detail::kSingular) {
+    status = 3;
+  } else {
+    status = 20;
+    n_iter = *max_iter;
+  }
+  diag[0] = status ? -(100. * status + n_iter) : n_iter;
+  if (status == 0) *max_iter = n_iter;
+
+  if (pooled) {
+    pfree(buf);
+    pool_rewind(work, mark);
+  }
+  return status;
+}
+
 }  // namespace kintera

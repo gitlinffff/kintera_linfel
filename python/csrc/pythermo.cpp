@@ -3,6 +3,7 @@
 #include <torch/extension.h>
 
 // kintera
+#include <kintera/thermo/equilibrate_tv.hpp>
 #include <kintera/thermo/relative_humidity.hpp>
 #include <kintera/thermo/thermo.hpp>
 #include <kintera/thermo/thermo_formatter.hpp>
@@ -107,4 +108,8 @@ void bind_thermo(py::module& m) {
 
   m.def("relative_humidity", &kintera::relative_humidity, arg("temp"),
         arg("conc"), arg("stoich"), arg("op"), arg("ngas") = -1);
+
+  m.def("equilibrate_tv", &kintera::equilibrate_tv, arg("temp"), arg("conc"),
+        arg("stoich"), arg("op"), arg("logsvp_eps") = 1.e-14,
+        arg("max_iter") = 100);
 }
