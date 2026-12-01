@@ -101,7 +101,7 @@ def _driver():
 # --------------------------------------------------------------------------------------------------
 def residual(c, S, lnK, T):
     """F_j = sum_i nu_ij ln(c_i R T) - ln K_j over the species of each reaction (0 * ln 0 := 0)."""
-    nu = -S
+    nu = -S.to(c.device)
     lc = torch.log(c * (R * T).unsqueeze(-1))
     term = torch.where(nu != 0, nu * lc.unsqueeze(-1), torch.zeros((), device=c.device))
     return term.sum(-2) - lnK
