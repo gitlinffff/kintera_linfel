@@ -20,6 +20,8 @@
 #include "thermo.hpp"
 #include "thermo_dispatch.hpp"
 #include "thermo_formatter.hpp"
+#include "uv_single.h"
+#include "uv_single.hpp"
 
 namespace kintera {
 
@@ -128,6 +130,7 @@ void ThermoYImpl::reset() {
 
   // clone() calls reset(); drop any count copied from the original.
   failures_ = torch::Tensor();
+  uv_terms_key_[0] = uv_terms_key_[1] = nullptr;
   tables_ = nullptr;
 }
 
@@ -136,6 +139,41 @@ torch::Tensor const& ThermoYImpl::_counter(torch::Device device) {
   TORCH_CHECK(!capture_active(device), "[ThermoY] prepare() before capture");
   c10::InferenceMode off(false);  // a normal tensor: add_ legal in both modes
   return failures_ = torch::zeros({3}, at::device(device).dtype(at::kLong));
+}
+
+std::pair<torch::Tensor, torch::Tensor> ThermoYImpl::_uv_terms(
+    ThermoTablesPtr const& t) {
+  if (uv_terms_key_[0] == t.get() && uv_terms_key_[1] == u0.data_ptr() &&
+      uv_terms_epoch_ == t->epoch)
+    return {uv_offset_, uv_cv_};
+  TORCH_CHECK(!capture_active(u0.device()),
+              "[ThermoY] prepare() before capture");
+  c10::InferenceMode off(false);
+  auto intEng_offset = u0 / inv_mu;  // J/kg -> J/mol
+  auto cv_const = cv0 / inv_mu;      // J/(kg K) -> J/(mol K)
+
+  // use-nasa9-cp: the solver's u and cv follow eval_intEng_R (add_nasa9 reads
+  // the table's rows; offsets and mask were built with it, no host read here)
+  if (t->nasa9_row.defined()) {
+    intEng_offset = torch::where(t->nasa9_uv, t->nasa9_offset, intEng_offset);
+    cv_const = torch::where(t->nasa9_uv, 0., cv_const);
+  }
+
+  // use_h2_cp: hand the solver the H2 energy of eval_intEng_R (the table's
+  // intEng_extra holds it in the H2 column)
+  auto names = options->species();
+  int h2 = std::find(names.begin(), names.end(), "H2") - names.begin();
+  if (options->use_h2_cp() && h2 < (int)options->intEng_R_extra().size()) {
+    intEng_offset[h2] =
+        (options->uref_R()[h2] + kNasa9Tref * options->cref_R()[h2]) *
+        constants::Rgas;
+    cv_const[h2] = 0.;
+  }
+
+  uv_offset_ = intEng_offset.contiguous(), uv_cv_ = cv_const.contiguous();
+  uv_terms_key_[0] = t.get(), uv_terms_key_[1] = u0.data_ptr();
+  uv_terms_epoch_ = t->epoch;
+  return {uv_offset_, uv_cv_};
 }
 
 void ThermoYImpl::reset_failures() {
@@ -262,6 +300,16 @@ torch::Tensor ThermoYImpl::forward(torch::Tensor rho, torch::Tensor intEng,
       "[ThermoY] options changed after prepare(): call reset() first");
 #endif
 
+  // one gas-only reaction on the NASA-9 table (no other u terms): the whole
+  // forward is one per-cell call (uv_single.h), with no torch op around it
+  if (uv_single && options->uv_solver() == "auto" && t->nasa9_vu &&
+      (int)options->species().size() <= kUVSingleMaxSpecies &&
+      !h2diss_fused_ok(options, rho, rho) &&
+      yfrac.size(0) + 1 == (int64_t)options->species().size() &&
+      yfrac.dim() == rho.dim() + 1) {
+    return _forward_single(rho, intEng, yfrac, warm_start, diag, t);
+  }
+
   auto yfrac0 = yfrac.clone();
   auto ivol = compute("DY->V", {rho, yfrac});
   auto vec = ivol.sizes().vec();
@@ -312,26 +360,7 @@ torch::Tensor ThermoYImpl::forward(torch::Tensor rho, torch::Tensor intEng,
   if (!uv_partitionable) uv_solver = 0;
   if (options->uv_solver() == "auto" && uv_single) uv_solver = 3;
 
-  auto intEng_offset = u0 / inv_mu;  // J/kg -> J/mol
-  auto cv_const = cv0 / inv_mu;      // J/(kg K) -> J/(mol K)
-
-  // use-nasa9-cp: the solver's u and cv follow eval_intEng_R (add_nasa9 reads
-  // the table's rows; offsets and mask were built with it, no host read here)
-  if (t->nasa9_row.defined()) {
-    intEng_offset = torch::where(t->nasa9_uv, t->nasa9_offset, intEng_offset);
-    cv_const = torch::where(t->nasa9_uv, 0., cv_const);
-  }
-
-  // use_h2_cp: hand the solver the H2 energy of eval_intEng_R (the table's
-  // intEng_extra holds it in the H2 column)
-  auto names = options->species();
-  int h2 = std::find(names.begin(), names.end(), "H2") - names.begin();
-  if (options->use_h2_cp() && h2 < (int)options->intEng_R_extra().size()) {
-    intEng_offset[h2] =
-        (options->uref_R()[h2] + kNasa9Tref * options->cref_R()[h2]) *
-        constants::Rgas;
-    cv_const[h2] = 0.;
-  }
+  auto [intEng_offset, cv_const] = _uv_terms(t);
 
   // call the equilibrium solver
   at::native::call_equilibrate_uv(conc.device().type(), iter,
@@ -356,6 +385,70 @@ torch::Tensor ThermoYImpl::forward(torch::Tensor rho, torch::Tensor intEng,
 
   vec[ivol.dim() - 1] = reactions.size();
   vec.push_back(reactions.size());
+  return gain.view(vec);
+}
+
+torch::Tensor ThermoYImpl::_forward_single(torch::Tensor rho,
+                                           torch::Tensor intEng,
+                                           torch::Tensor const& yfrac,
+                                           bool warm_start,
+                                           torch::optional<torch::Tensor> diag,
+                                           ThermoTablesPtr const& t) {
+  auto [intEng_offset, cv_const] = _uv_terms(t);
+  auto fail = _counter(rho.device());
+  // allocates only when the buffers do not fit; a cold start is reset per
+  // cell inside the kernel
+  _active_set(rho.device(), rho.sizes(), /*cold=*/false);
+
+  auto vec = rho.sizes().vec();
+  vec.push_back(1);  // nreaction^2 = 1
+  auto gain = torch::empty(vec, rho.options());
+  if (!diag.has_value()) diag = torch::zeros(vec, rho.options());
+
+  // yfrac (ny, ...) seen as (..., ny); the species stride is yfrac's first
+  std::vector<int64_t> perm;
+  for (int i = 1; i < yfrac.dim(); ++i) perm.push_back(i);
+  perm.push_back(0);
+  auto y = yfrac.permute(perm);
+
+  // the KKT fallback's pool, one row per cell (float64 rows keep it aligned)
+  int nspecies = options->species().size();
+  size_t bytes = rho.scalar_type() == torch::kFloat64
+                     ? uv_single_work_bytes<double>(nspecies)
+                     : uv_single_work_bytes<float>(nspecies);
+  auto wvec = rho.sizes().vec();
+  wvec.push_back((bytes + 7) / 8);
+  auto work = torch::empty(wvec, rho.options().dtype(torch::kFloat64));
+
+  auto iter =
+      at::TensorIteratorConfig()
+          .resize_outputs(false)
+          .check_all_same_dtype(false)
+          .declare_static_shape(y.sizes(), /*squash_dims=*/{y.dim() - 1})
+          .add_output(gain)
+          .add_output(diag.value())
+          .add_output(y)
+          .add_output(work)
+          .add_owned_input(rho.unsqueeze(-1))
+          .add_owned_input(intEng.unsqueeze(-1))
+          .add_input(reaction_set)
+          .add_owned_input(nactive.unsqueeze(-1))
+          .build();
+
+  int64_t before = fail.is_cpu() ? fail.data_ptr<int64_t>()[0] : 0;
+  at::native::call_uv_single(rho.device().type(), iter, yfrac.stride(0),
+                             /*cold=*/!warm_start, options->vapor_ids().size(),
+                             t->inv_mu, stoich, intEng_offset, cv_const, *t,
+                             options->ftol(), options->max_iter(), fail);
+  if (fail.is_cpu()) {  // host memory: no device read
+    auto n = fail.data_ptr<int64_t>()[0] - before;
+    if (n > 0) {
+      TORCH_WARN("ThermoYImpl::forward: saturation adjustment failed in ", n,
+                 " cell(s); diag = -(100 * status + iterations)");
+    }
+  }
+  vec.back() = 1;
+  vec.push_back(1);
   return gain.view(vec);
 }
 

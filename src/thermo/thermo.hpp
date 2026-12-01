@@ -388,6 +388,17 @@ class ThermoYImpl : public torch::nn::Cloneable<ThermoYImpl> {
   ThermoTablesPtr tables_;  // of the last prepare(); reset() drops it
   torch::Tensor failures_;
   torch::Tensor const& _counter(torch::Device device);  // made if missing
+  //! the UV solver's intEng_offset [J/mol] and cv_const [J/(mol K)] for the
+  //! table t, made once per table (forward then launches nothing for them)
+  std::pair<torch::Tensor, torch::Tensor> _uv_terms(ThermoTablesPtr const& t);
+  torch::Tensor uv_offset_, uv_cv_;
+  void const* uv_terms_key_[2] = {nullptr, nullptr};
+  int64_t uv_terms_epoch_ = -1;
+  //! forward for one gas-only reaction on the NASA-9 table: one per-cell call
+  torch::Tensor _forward_single(torch::Tensor rho, torch::Tensor intEng,
+                                torch::Tensor const& yfrac, bool warm_start,
+                                torch::optional<torch::Tensor> diag,
+                                ThermoTablesPtr const& t);
   //! the last warm start, or a cold one (in place when the buffers fit)
   void _active_set(torch::Device device, torch::IntArrayRef shape, bool cold);
 

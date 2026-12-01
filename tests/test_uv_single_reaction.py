@@ -107,7 +107,8 @@ def test_uv_single_reaction_matches_torch(dev, start):
     p = problem(torch.device(dev))
     T, c, d = solve(p, starts(p)[start])
     e = errors(p, T, c)
-    print(dev, start, {k: f"{v:.2e}" for k, v in e.items()}, "failed cells", int((d < 0).sum()))
+    print(dev, start, {k: f"{v:.2e}" for k, v in e.items()}, "failed cells", int((d < 0).sum()),
+          "KKT fallback cells", int((d >= 1000).sum()))
     assert int((d < 0).sum()) == 0
     bad = {k: v for k, v in e.items() if not v <= TOL}
     assert not bad, f"{dev} {start}: above {TOL}: {bad}"
