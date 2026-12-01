@@ -14,6 +14,10 @@ at the reference T so that they measure the UV composition alone: the frozen VU-
 driver applies afterwards carries its own rounding (about 6e-13 in T), which the T check covers.
 The KKT route stops at the solver ftol (1e-6 in ln Kp), so it fails these bounds (RED); the
 single-reaction route (equilibrate_uv_single) meets them (GREEN).
+
+ThermoY.forward on this deck is one per-cell call (uv_single.h): on CUDA one kernel launch and no
+memcpy (so no host read); on the CPU no torch compute op around the per-cell loop (allocations and
+views only).
 """
 import importlib.util
 import os
@@ -21,6 +25,7 @@ import os
 import pytest
 import torch
 from kintera import ThermoOptions, ThermoY
+from torch.profiler import ProfilerActivity, profile
 
 torch.set_default_dtype(torch.float64)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,3 +111,39 @@ def test_uv_single_reaction_matches_torch(dev, start):
     assert int((d < 0).sum()) == 0
     bad = {k: v for k, v in e.items() if not v <= TOL}
     assert not bad, f"{dev} {start}: above {TOL}: {bad}"
+
+
+LAUNCH = ("cudaLaunchKernel", "cuLaunchKernel", "cudaLaunchKernelExC", "cuLaunchKernelEx")
+# ops that allocate or view, but compute nothing
+NO_COMPUTE = {"aten::empty", "aten::empty_strided", "aten::empty_like", "aten::permute",
+              "aten::unsqueeze", "aten::as_strided", "aten::view", "aten::squeeze",
+              "aten::select", "aten::narrow", "aten::expand", "aten::alias", "aten::detach",
+              "aten::t", "aten::transpose", "aten::resize_"}
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_uv_single_reaction_forward_is_one_call(dev):
+    p = problem(torch.device(dev))
+    th, rho, U = p["th"], p["rho"], p["U"]
+    y0 = starts(p)["warm"]
+    d = torch.zeros(rho.numel(), 1, device=rho.device)
+    for _ in range(2):  # tables, counters, active set and offsets made here
+        th.forward(rho, U, y0.clone(), False, d)
+    y = y0.clone()
+    acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if dev == "cuda" else [])
+    if dev == "cuda":
+        torch.cuda.synchronize()
+    with profile(activities=acts) as prof:
+        th.forward(rho, U, y, False, d)
+        if dev == "cuda":
+            torch.cuda.synchronize()
+    ev = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CPU]
+    if dev == "cuda":
+        launches = sum(1 for e in ev if e.name in LAUNCH)
+        copies = [e.name for e in ev if "Memcpy" in e.name or "memcpy" in e.name]
+        print(dev, "launches", launches, "copies", len(copies))
+        assert launches == 1 and not copies, f"{launches} launches, copies {copies}"
+    else:
+        ops = sorted({e.name for e in ev if e.name.startswith("aten::")} - NO_COMPUTE)
+        print(dev, "compute ops", ops)
+        assert not ops, f"forward dispatches {ops}"
