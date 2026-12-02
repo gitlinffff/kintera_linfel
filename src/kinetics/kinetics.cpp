@@ -417,14 +417,19 @@ torch::Tensor KineticsImpl::jacobian(
   }
 
   // prod_{i != j} C_i^nu_i without dividing by C_j: the exclusive products
-  // from the left and from the right.
-  auto ones = torch::ones_like(cpow.narrow(-1, 0, 1));
-  auto left = torch::cat(
-      {ones, torch::cumprod(cpow, -1).narrow(-1, 0, nspecies - 1)}, -1);
-  auto right = torch::cat(
-      {torch::cumprod(cpow.flip(-1), -1).flip(-1).narrow(-1, 1, nspecies - 1),
-       ones},
-      -1);
+  // from the left and from the right, as running products along the species
+  // axis (an innermost-dim cumprod launches one block per short row on CUDA)
+  auto left = torch::empty_like(cpow);
+  auto right = torch::empty_like(cpow);
+  left.select(-1, 0).fill_(1.);
+  right.select(-1, nspecies - 1).fill_(1.);
+  for (int64_t i = 1; i < nspecies; ++i) {
+    auto l = left.select(-1, i);
+    torch::mul_out(l, left.select(-1, i - 1), cpow.select(-1, i - 1));
+    int64_t r = nspecies - 1 - i;
+    auto rr = right.select(-1, r);
+    torch::mul_out(rr, right.select(-1, r + 1), cpow.select(-1, r + 1));
+  }
   // nu_j C_j^(nu_j - 1), 0 where the species does not react; the exponent is
   // held at 0 there so that no negative power of a zero concentration forms.
   // A fractional order below 1 has an unbounded derivative at zero
